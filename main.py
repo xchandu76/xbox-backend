@@ -25,7 +25,7 @@ async def lifespan(app: FastAPI):
     yield
     scheduler.shutdown()
 
-app = FastAPI(title="MovieBox-Style Streaming API", lifespan=lifespan)
+app = FastAPI(title="Xbox Streaming API", lifespan=lifespan)
 
 @app.get("/api/v1/home")
 def get_home(db: Session = Depends(get_db)):
