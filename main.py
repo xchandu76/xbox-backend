@@ -158,3 +158,6 @@ async def get_streams(media_type: str, tmdb_id: int, season: int = 1, episode: i
         raise HTTPException(status_code=400, detail="media_type must be movie or tv")
     return {"tmdb_id": tmdb_id, "media_type": media_type, "season": season if media_type == "tv" else None, "episode": episode if media_type == "tv" else None, "servers": servers}
 
+
+from v2_routes import router as v2_router
+app.include_router(v2_router)
