@@ -1,107 +1,143 @@
-import time
-import jwt
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, Query
-from pydantic import BaseModel
-from sqlalchemy.orm import Session
-from apscheduler.schedulers.background import BackgroundScheduler
+import os
+import httpx
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 
-from database import Base, engine, get_db, SessionLocal
-from models import MediaItem, StreamSource
-from tmdb_service import seed_demo_catalog, sync_tmdb_trending
-from health_worker import check_all_sources
+app = FastAPI(title="Xbox Streaming API", version="2.0")
 
-JWT_SECRET = "change-this-in-production-secret"
-scheduler = BackgroundScheduler()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-    seed_demo_catalog(db)
-    db.close()
-    scheduler.add_job(check_all_sources, "interval", hours=2)
-    scheduler.start()
-    yield
-    scheduler.shutdown()
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
+TMDB_BASE = "https://api.themoviedb.org/3"
+IMG_POSTER = "https://image.tmdb.org/t/p/w500"
+IMG_BACKDROP = "https://image.tmdb.org/t/p/w1280"
 
-app = FastAPI(title="Xbox Streaming API", lifespan=lifespan)
+def format_item(item: dict, default_type: str = "movie"):
+    media_type = item.get("media_type", default_type)
+    if media_type not in ("movie", "tv"):
+        return None
+    title = item.get("title") or item.get("name") or "Untitled"
+    date = item.get("release_date") or item.get("first_air_date") or ""
+    return {
+        "tmdb_id": item.get("id"),
+        "media_type": media_type,
+        "title": title,
+        "poster_url": f"{IMG_POSTER}{item['poster_path']}" if item.get("poster_path") else "",
+        "backdrop_url": f"{IMG_BACKDROP}{item['backdrop_path']}" if item.get("backdrop_path") else "",
+        "release_year": date[:4] if date else "",
+        "rating": round(float(item.get("vote_average", 0)), 1),
+        "adult": bool(item.get("adult", False)),
+        "overview": item.get("overview", "")
+    }
+
+async def tmdb_get(path: str, params: dict = None):
+    if not TMDB_API_KEY:
+        raise HTTPException(status_code=500, detail="TMDB_API_KEY missing in Render Environment")
+    q = {"api_key": TMDB_API_KEY, "language": "en-US"}
+    if params:
+        q.update(params)
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        r = await client.get(f"{TMDB_BASE}{path}", params=q)
+        if r.status_code != 200:
+            raise HTTPException(status_code=r.status_code, detail="TMDB API error")
+        return r.json()
+
+@app.get("/")
+def root():
+    return {"status": "online", "app": "Xbox API v2.0", "features": ["movies", "tv", "search", "adult", "trailers"]}
 
 @app.get("/api/v1/home")
-def get_home(db: Session = Depends(get_db)):
-    all_items = db.query(MediaItem).all()
-    def serialize(items):
-        return [
-            {
-                "tmdb_id": i.tmdb_id,
-                "title": i.title,
-                "poster_url": i.poster_url,
-                "backdrop_url": i.backdrop_url,
-                "release_year": i.release_year,
-                "rating": i.rating,
-                "genre": i.genre,
-            }
-            for i in items
-        ]
-    return {
-        "hero": serialize(all_items[:3]),
-        "rows": [
-            {"title": "Trending Now", "items": serialize([x for x in all_items if x.category == "trending"] or all_items)},
-            {"title": "Popular Movies", "items": serialize([x for x in all_items if x.category == "popular"] or all_items)},
-            {"title": "Top Rated", "items": serialize([x for x in all_items if x.category == "top_rated"] or all_items)},
-        ],
-    }
+async def get_home(adult: bool = Query(False)):
+    inc_adult = "true" if adult else "false"
+    trending_movies = await tmdb_get("/trending/movie/day")
+    trending_tv = await tmdb_get("/trending/tv/day")
+    popular_movies = await tmdb_get("/movie/popular")
+    top_rated_tv = await tmdb_get("/tv/top_rated")
+    hindi_movies = await tmdb_get("/discover/movie", {
+        "with_original_language": "hi",
+        "sort_by": "popularity.desc",
+        "include_adult": inc_adult
+    })
+
+    t_movies = [x for x in (format_item(i, "movie") for i in trending_movies.get("results", [])) if x]
+    t_tv = [x for x in (format_item(i, "tv") for i in trending_tv.get("results", [])) if x]
+    p_movies = [x for x in (format_item(i, "movie") for i in popular_movies.get("results", [])) if x]
+    top_tv = [x for x in (format_item(i, "tv") for i in top_rated_tv.get("results", [])) if x]
+    bollywood = [x for x in (format_item(i, "movie") for i in hindi_movies.get("results", [])) if x]
+
+    rows = [
+        {"title": "Trending Movies", "items": t_movies},
+        {"title": "Trending Web Series", "items": t_tv},
+        {"title": "Bollywood & Hindi", "items": bollywood},
+        {"title": "Popular Movies", "items": p_movies},
+        {"title": "Top Rated Web Series", "items": top_tv},
+    ]
+
+    if adult:
+        adult_res = await tmdb_get("/discover/movie", {
+            "include_adult": "true",
+            "sort_by": "popularity.desc",
+            "certification_country": "US",
+            "certification": "NC-17"
+        })
+        adult_items = [x for x in (format_item(i, "movie") for i in adult_res.get("results", [])) if x]
+        rows.append({"title": "18+ Adult Content", "items": adult_items})
+
+    return {"hero": t_movies[:5], "rows": rows}
 
 @app.get("/api/v1/search")
-def search_media(q: str = Query(..., min_length=1), db: Session = Depends(get_db)):
-    items = db.query(MediaItem).filter(MediaItem.title.ilike(f"%{q}%")).limit(30).all()
-    return [{"tmdb_id": i.tmdb_id, "title": i.title, "poster_url": i.poster_url, "release_year": i.release_year, "rating": i.rating} for i in items]
+async def search_content(q: str = Query(..., min_length=1), adult: bool = Query(False)):
+    data = await tmdb_get("/search/multi", {"query": q, "include_adult": "true" if adult else "false"})
+    results = [x for x in (format_item(i) for i in data.get("results", [])) if x]
+    return {"query": q, "count": len(results), "results": results}
 
-@app.get("/api/v1/detail/{tmdb_id}")
-def get_detail(tmdb_id: int, db: Session = Depends(get_db)):
-    item = db.query(MediaItem).filter_by(tmdb_id=tmdb_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Movie not found")
-    return {
-        "tmdb_id": item.tmdb_id, "title": item.title, "overview": item.overview,
-        "poster_url": item.poster_url, "backdrop_url": item.backdrop_url,
-        "release_year": item.release_year, "rating": item.rating, "genre": item.genre,
-    }
+@app.get("/api/v1/details/{media_type}/{tmdb_id}")
+async def get_details(media_type: str, tmdb_id: int):
+    if media_type not in ("movie", "tv"):
+        raise HTTPException(status_code=400, detail="media_type must be movie or tv")
+    data = await tmdb_get(f"/{media_type}/{tmdb_id}", {"append_to_response": "videos,watch/providers"})
+    info = format_item(data, media_type)
+    info["genres"] = [g["name"] for g in data.get("genres", [])]
+    
+    # Official YouTube Trailers
+    trailers = [
+        f"https://www.youtube.com/watch?v={v['key']}"
+        for v in data.get("videos", {}).get("results", [])
+        if v.get("site") == "YouTube" and v.get("type") in ("Trailer", "Teaser")
+    ]
+    info["trailers"] = trailers
 
-@app.get("/api/v1/sources/{tmdb_id}")
-def get_sources(tmdb_id: int, db: Session = Depends(get_db)):
-    item = db.query(MediaItem).filter_by(tmdb_id=tmdb_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Movie not found")
-    return [{"id": s.id, "server_name": s.server_name, "quality": s.quality, "stream_url": s.stream_url} for s in item.sources if s.is_alive]
+    if media_type == "tv":
+        info["number_of_seasons"] = data.get("number_of_seasons", 1)
+        info["seasons"] = [
+            {
+                "season_number": s["season_number"],
+                "name": s["name"],
+                "episode_count": s["episode_count"],
+                "poster_url": f"{IMG_POSTER}{s['poster_path']}" if s.get("poster_path") else ""
+            }
+            for s in data.get("seasons", []) if s.get("season_number", 0) > 0
+        ]
+    return info
 
-@app.get("/api/v1/subtitles/{tmdb_id}")
-def get_subtitles(tmdb_id: int, db: Session = Depends(get_db)):
-    item = db.query(MediaItem).filter_by(tmdb_id=tmdb_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Movie not found")
-    return [{"language": sub.language, "lang_code": sub.lang_code, "subtitle_url": sub.subtitle_url} for sub in item.subtitles]
+@app.get("/api/v1/tv/{tmdb_id}/season/{season_number}")
+async def get_season_episodes(tmdb_id: int, season_number: int):
+    data = await tmdb_get(f"/tv/{tmdb_id}/season/{season_number}")
+    episodes = [
+        {
+            "episode_number": ep["episode_number"],
+            "name": ep["name"],
+            "overview": ep.get("overview", ""),
+            "still_url": f"{IMG_POSTER}{ep['still_path']}" if ep.get("still_path") else "",
+            "air_date": ep.get("air_date", "")
+        }
+        for ep in data.get("episodes", [])
+    ]
+    return {"tmdb_id": tmdb_id, "season_number": season_number, "episodes": episodes}
+O
 
-@app.post("/api/v1/playback-token/{tmdb_id}")
-def create_playback_token(tmdb_id: int):
-    token = jwt.encode({"tmdb_id": tmdb_id, "exp": int(time.time()) + 3600}, JWT_SECRET, algorithm="HS256")
-    return {"token": token, "expires_in": 3600}
-
-class AddSourceReq(BaseModel):
-    server_name: str
-    quality: str
-    stream_url: str
-
-@app.post("/api/v1/admin/sources/{tmdb_id}")
-def add_source(tmdb_id: int, req: AddSourceReq, db: Session = Depends(get_db)):
-    item = db.query(MediaItem).filter_by(tmdb_id=tmdb_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Movie not found")
-    src = StreamSource(media_id=item.id, server_name=req.server_name, quality=req.quality, stream_url=req.stream_url, is_alive=True)
-    db.add(src)
-    db.commit()
-    return {"status": "added", "source_id": src.id}
-
-@app.post("/api/v1/admin/sync-tmdb")
-async def trigger_tmdb_sync(db: Session = Depends(get_db)):
-    return await sync_tmdb_trending(db)
