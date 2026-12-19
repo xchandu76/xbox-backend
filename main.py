@@ -49,7 +49,7 @@ async def tmdb_get(path: str, params: dict = None):
 
 @app.get("/")
 def root():
-    return {"status": "online", "app": "Xbox API v2.0", "features": ["movies", "tv", "search", "adult", "trailers"]}
+    return {"status": "online", "app": "Xbox API v2.0", "features": ["movies", "tv", "search", "adult", "multi-server-hd"]}
 
 @app.get("/api/v1/home")
 async def get_home(adult: bool = Query(False)):
@@ -100,18 +100,14 @@ async def search_content(q: str = Query(..., min_length=1), adult: bool = Query(
 async def get_details(media_type: str, tmdb_id: int):
     if media_type not in ("movie", "tv"):
         raise HTTPException(status_code=400, detail="media_type must be movie or tv")
-    data = await tmdb_get(f"/{media_type}/{tmdb_id}", {"append_to_response": "videos,watch/providers"})
+    data = await tmdb_get(f"/{media_type}/{tmdb_id}", {"append_to_response": "videos"})
     info = format_item(data, media_type)
     info["genres"] = [g["name"] for g in data.get("genres", [])]
-    
-    # Official YouTube Trailers
-    trailers = [
+    info["trailers"] = [
         f"https://www.youtube.com/watch?v={v['key']}"
         for v in data.get("videos", {}).get("results", [])
         if v.get("site") == "YouTube" and v.get("type") in ("Trailer", "Teaser")
     ]
-    info["trailers"] = trailers
-
     if media_type == "tv":
         info["number_of_seasons"] = data.get("number_of_seasons", 1)
         info["seasons"] = [
@@ -139,5 +135,26 @@ async def get_season_episodes(tmdb_id: int, season_number: int):
         for ep in data.get("episodes", [])
     ]
     return {"tmdb_id": tmdb_id, "season_number": season_number, "episodes": episodes}
-O
+
+@app.get("/api/v1/stream/{media_type}/{tmdb_id}")
+async def get_streams(media_type: str, tmdb_id: int, season: int = 1, episode: int = 1):
+    if media_type == "movie":
+        servers = [
+            {"name": "Server 1 (VidSrc HD)", "quality": "1080p", "url": f"https://vidsrc.cc/v2/embed/movie/{tmdb_id}"},
+            {"name": "Server 2 (AutoEmbed HD)", "quality": "1080p", "url": f"https://player.autoembed.cc/embed/movie/{tmdb_id}"},
+            {"name": "Server 3 (VidSrc Me)", "quality": "1080p", "url": f"https://vidsrc.me/embed/movie?tmdb={tmdb_id}"},
+            {"name": "Server 4 (2Embed)", "quality": "720p/1080p", "url": f"https://www.2embed.cc/embed/{tmdb_id}"},
+            {"name": "Server 5 (SuperEmbed)", "quality": "1080p", "url": f"https://multiembed.mov/?video_id={tmdb_id}&tmdb=1"},
+        ]
+    elif media_type == "tv":
+        servers = [
+            {"name": "Server 1 (VidSrc HD)", "quality": "1080p", "url": f"https://vidsrc.cc/v2/embed/tv/{tmdb_id}/{season}/{episode}"},
+            {"name": "Server 2 (AutoEmbed HD)", "quality": "1080p", "url": f"https://player.autoembed.cc/embed/tv/{tmdb_id}/{season}/{episode}"},
+            {"name": "Server 3 (VidSrc Me)", "quality": "1080p", "url": f"https://vidsrc.me/embed/tv?tmdb={tmdb_id}&season={season}&episode={episode}"},
+            {"name": "Server 4 (2Embed)", "quality": "720p/1080p", "url": f"https://www.2embed.cc/embedtv/{tmdb_id}&s={season}&e={episode}"},
+            {"name": "Server 5 (SuperEmbed)", "quality": "1080p", "url": f"https://multiembed.mov/?video_id={tmdb_id}&tmdb=1&s={season}&e={episode}"},
+        ]
+    else:
+        raise HTTPException(status_code=400, detail="media_type must be movie or tv")
+    return {"tmdb_id": tmdb_id, "media_type": media_type, "season": season if media_type == "tv" else None, "episode": episode if media_type == "tv" else None, "servers": servers}
 
