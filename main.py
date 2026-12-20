@@ -1,3 +1,4 @@
+import asyncio
 import os
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -54,28 +55,42 @@ def root():
 @app.get("/api/v1/home")
 async def get_home(adult: bool = Query(False)):
     inc_adult = "true" if adult else "false"
-    trending_movies = await tmdb_get("/trending/movie/day")
-    trending_tv = await tmdb_get("/trending/tv/day")
-    popular_movies = await tmdb_get("/movie/popular")
-    top_rated_tv = await tmdb_get("/tv/top_rated")
-    hindi_movies = await tmdb_get("/discover/movie", {
-        "with_original_language": "hi",
-        "sort_by": "popularity.desc",
-        "include_adult": inc_adult
-    })
+    tasks = [
+        tmdb_get("/trending/movie/day"),
+        tmdb_get("/trending/tv/day"),
+        tmdb_get("/discover/movie", {"with_original_language": "hi", "sort_by": "popularity.desc", "include_adult": inc_adult}),
+        tmdb_get("/discover/tv", {"with_original_language": "hi", "sort_by": "popularity.desc"}),
+        tmdb_get("/discover/movie", {"with_original_language": "ta|te|ml|kn", "sort_by": "popularity.desc", "include_adult": inc_adult}),
+        tmdb_get("/discover/tv", {"with_genres": "16", "with_original_language": "ja", "sort_by": "popularity.desc"}),
+        tmdb_get("/discover/tv", {"with_original_language": "ko", "sort_by": "popularity.desc"}),
+        tmdb_get("/discover/tv", {"with_genres": "80", "sort_by": "popularity.desc"}),
+        tmdb_get("/discover/movie", {"with_genres": "28,878", "sort_by": "popularity.desc", "include_adult": inc_adult}),
+        tmdb_get("/discover/movie", {"with_genres": "27", "sort_by": "popularity.desc", "include_adult": inc_adult}),
+        tmdb_get("/discover/movie", {"with_genres": "35", "sort_by": "popularity.desc", "include_adult": inc_adult}),
+        tmdb_get("/movie/popular"),
+        tmdb_get("/tv/top_rated"),
+    ]
+    res = await asyncio.gather(*tasks, return_exceptions=True)
 
-    t_movies = [x for x in (format_item(i, "movie") for i in trending_movies.get("results", [])) if x]
-    t_tv = [x for x in (format_item(i, "tv") for i in trending_tv.get("results", [])) if x]
-    p_movies = [x for x in (format_item(i, "movie") for i in popular_movies.get("results", [])) if x]
-    top_tv = [x for x in (format_item(i, "tv") for i in top_rated_tv.get("results", [])) if x]
-    bollywood = [x for x in (format_item(i, "movie") for i in hindi_movies.get("results", [])) if x]
+    def parse(idx, mtype):
+        d = res[idx] if isinstance(res[idx], dict) else {}
+        return [x for x in (format_item(i, mtype) for i in d.get("results", [])) if x]
 
+    t_movies = parse(0, "movie")
     rows = [
         {"title": "Trending Movies", "items": t_movies},
-        {"title": "Trending Web Series", "items": t_tv},
-        {"title": "Bollywood & Hindi", "items": bollywood},
-        {"title": "Popular Movies", "items": p_movies},
-        {"title": "Top Rated Web Series", "items": top_tv},
+        {"title": "Trending Web Series", "items": parse(1, "tv")},
+        {"title": "Bollywood & Hindi Movies", "items": parse(2, "movie")},
+        {"title": "Hindi Web Series", "items": parse(3, "tv")},
+        {"title": "South Indian Blockbusters", "items": parse(4, "movie")},
+        {"title": "Top Anime Series", "items": parse(5, "tv")},
+        {"title": "K-Drama Hits", "items": parse(6, "tv")},
+        {"title": "Crime & Thriller Series", "items": parse(7, "tv")},
+        {"title": "Hollywood Action & Sci-Fi", "items": parse(8, "movie")},
+        {"title": "Horror & Mystery Movies", "items": parse(9, "movie")},
+        {"title": "Comedy & Family Hits", "items": parse(10, "movie")},
+        {"title": "Popular Movies", "items": parse(11, "movie")},
+        {"title": "Top Rated Web Series", "items": parse(12, "tv")},
     ]
 
     if adult:
